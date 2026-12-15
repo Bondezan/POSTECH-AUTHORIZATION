@@ -1,0 +1,322 @@
+name: Deploy authorization Lambda
+
+on:
+  push:
+    branches: [main, master]
+    paths:
+      - "lambda/**"
+      - "infra/**"
+      - ".github/**"
+      - "README.md"
+  pull_request:
+    paths:
+      - "lambda/**"
+      - "infra/**"
+      - ".github/**"
+      - "README.md"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: postech-authorization-lambda
+  cancel-in-progress: false
+
+jobs:
+  test:
+    name: Test authorization Lambda
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: python -m pip install -r lambda/auth/requirements.txt
+
+      - name: Run unit tests
+        working-directory: lambda/auth
+        run: python -m unittest discover -p "test_*.py" -v
+
+      - name: Check Python syntax
+        run: python -m compileall -q lambda/auth
+
+      - name: Set up Terraform
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: 1.13.4
+          terraform_wrapper: false
+
+      - name: Check Terraform formatting and configuration
+        working-directory: infra/terraform
+        run: |
+          terraform fmt -check
+          terraform init -backend=false -input=false
+          terraform validate
+
+  deploy:
+    name: Package and deploy Lambda
+    needs: test
+    if: >-
+      github.event_name != 'pull_request' &&
+      (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Validate GitHub AWS configuration
+        env:
+          AWS_ACCESS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          AWS_SESSION_TOKEN: ${{ secrets.AWS_SESSION_TOKEN }}
+          AWS_REGION: ${{ secrets.AWS_REGION }}
+          EXPECTED_AWS_ACCOUNT_ID: ${{ secrets.AWS_ACCOUNT_ID }}
+          EKS_ADMIN_CIDR_JSON: ${{ secrets.EKS_ADMIN_CIDR_JSON }}
+        run: |
+          set -euo pipefail
+          test -n "$AWS_ACCESS_KEY_ID"
+          test -n "$AWS_SECRET_ACCESS_KEY"
+          test -n "$AWS_SESSION_TOKEN"
+          test -n "$AWS_REGION"
+          test -n "$EXPECTED_AWS_ACCOUNT_ID"
+          jq -e 'type == "array" and length > 0 and all(.[]; type == "string" and test("^([0-9]{1,3}\\.){3}[0-9]{1,3}/([0-9]|[12][0-9]|3[0-2])$") and . != "0.0.0.0/0")' \
+            <<< "$EKS_ADMIN_CIDR_JSON" > /dev/null
+          echo "AWS_REGION=$AWS_REGION" >> "$GITHUB_ENV"
+          echo "EXPECTED_AWS_ACCOUNT_ID=$EXPECTED_AWS_ACCOUNT_ID" >> "$GITHUB_ENV"
+          echo "EKS_ADMIN_CIDR_JSON=$EKS_ADMIN_CIDR_JSON" >> "$GITHUB_ENV"
+          echo "TF_VAR_aws_region=$AWS_REGION" >> "$GITHUB_ENV"
+          echo "TF_STATE_KEY=postech/auth-lambda/terraform.tfstate" >> "$GITHUB_ENV"
+
+      - name: Configure AWS credentials
+        id: aws_credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-session-token: ${{ secrets.AWS_SESSION_TOKEN }}
+          aws-region: ${{ secrets.AWS_REGION }}
+
+      - name: Verify AWS account and bootstrap Terraform state bucket
+        run: |
+          set -euo pipefail
+          actual_account_id="$(aws sts get-caller-identity --query Account --output text)"
+          if [ "$actual_account_id" != "$EXPECTED_AWS_ACCOUNT_ID" ]; then
+            echo "::error::The active AWS credentials do not match AWS_ACCOUNT_ID."
+            exit 1
+          fi
+
+          bucket="postech-tfstate-${EXPECTED_AWS_ACCOUNT_ID}-${AWS_REGION}"
+          if ! aws s3api head-bucket --bucket "$bucket" >/dev/null 2>&1; then
+            if [ "$AWS_REGION" = "us-east-1" ]; then
+              aws s3api create-bucket --bucket "$bucket" --region "$AWS_REGION"
+            else
+              aws s3api create-bucket \
+                --bucket "$bucket" \
+                --region "$AWS_REGION" \
+                --create-bucket-configuration "LocationConstraint=$AWS_REGION"
+            fi
+          fi
+
+          aws s3api put-public-access-block \
+            --bucket "$bucket" \
+            --public-access-block-configuration \
+            BlockPublicAcls=true,IgnorePublicAcls=true,BlockPublicPolicy=true,RestrictPublicBuckets=true
+          aws s3api put-bucket-versioning \
+            --bucket "$bucket" \
+            --versioning-configuration Status=Enabled
+          aws s3api put-bucket-encryption \
+            --bucket "$bucket" \
+            --server-side-encryption-configuration \
+            '{"Rules":[{"ApplyServerSideEncryptionByDefault":{"SSEAlgorithm":"AES256"}}]}'
+          echo "TF_STATE_BUCKET=$bucket" >> "$GITHUB_ENV"
+
+      - name: Set up Python for Lambda package
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Package Linux-compatible Lambda dependencies
+        run: |
+          set -euo pipefail
+          package_dir="$GITHUB_WORKSPACE/lambda/auth/build/package"
+          mkdir -p "$package_dir"
+          python -m pip install \
+            --platform manylinux2014_x86_64 \
+            --only-binary=:all: \
+            --implementation cp \
+            --python-version 3.12 \
+            --target "$package_dir" \
+            -r lambda/auth/requirements.txt
+          cp lambda/auth/handler.py "$package_dir/handler.py"
+          (cd "$package_dir" && zip -qr ../auth_lambda.zip .)
+
+      - name: Set up kubectl
+        uses: azure/setup-kubectl@v4
+        with:
+          version: v1.34.0
+
+      - name: Prepare EKS access and JWT signing secret
+        env:
+          EKS_ADMIN_CIDR_JSON: ${{ secrets.EKS_ADMIN_CIDR_JSON }}
+        run: |
+          set -euo pipefail
+          bash .github/scripts/eks-runner-api-access.sh allow
+
+          aws eks update-kubeconfig --region "$AWS_REGION" --name postech-dev
+          jwt_signing_key="$(kubectl get secret postech-secrets -n postech \
+            -o jsonpath='{.data.SECRET_KEY}' | base64 --decode)"
+          if [ -z "$jwt_signing_key" ]; then
+            echo "::error::The existing Kubernetes SECRET_KEY is missing."
+            exit 1
+          fi
+          echo "::add-mask::$jwt_signing_key"
+          secret_file="$(mktemp)"
+          trap 'rm -f "$secret_file"' EXIT
+          printf '%s' "$jwt_signing_key" > "$secret_file"
+
+          secret_name="postech/dev/auth-jwt-signing-key"
+          if aws secretsmanager describe-secret --secret-id "$secret_name" >/dev/null 2>&1; then
+            current_signing_key="$(aws secretsmanager get-secret-value \
+              --secret-id "$secret_name" \
+              --query SecretString --output text)"
+            if [ "$current_signing_key" != "$jwt_signing_key" ]; then
+              aws secretsmanager put-secret-value \
+                --secret-id "$secret_name" \
+                --secret-string "file://$secret_file" >/dev/null
+            fi
+            unset current_signing_key
+          else
+            aws secretsmanager create-secret \
+              --name "$secret_name" \
+              --description "Existing Django SECRET_KEY used to sign POSTECH SimpleJWT tokens" \
+              --secret-string "file://$secret_file" >/dev/null
+          fi
+          unset jwt_signing_key
+
+          demo_password="$(kubectl get secret postech-secrets -n postech \
+            -o jsonpath='{.data.DEMO_USER_PASSWORD}' | base64 --decode)"
+          if [ -z "$demo_password" ]; then
+            echo "::error::The existing Kubernetes DEMO_USER_PASSWORD is missing."
+            exit 1
+          fi
+          echo "::add-mask::$demo_password"
+          echo "POSTECH_DEMO_PASSWORD=$demo_password" >> "$GITHUB_ENV"
+          unset demo_password
+
+          api_address=""
+          for attempt in $(seq 1 60); do
+            api_address="$(kubectl get service postech-api -n postech \
+              -o jsonpath='{.status.loadBalancer.ingress[0].hostname}')"
+            if [ -z "$api_address" ]; then
+              api_address="$(kubectl get service postech-api -n postech \
+                -o jsonpath='{.status.loadBalancer.ingress[0].ip}')"
+            fi
+            if [ -n "$api_address" ]; then
+              break
+            fi
+            sleep 5
+          done
+          if [ -z "$api_address" ]; then
+            echo "::error::The existing API load balancer has no public address."
+            exit 1
+          fi
+          echo "POSTECH_API_URL=http://$api_address:8000" >> "$GITHUB_ENV"
+
+          database_secret_arn="$(aws rds describe-db-instances \
+            --region "$AWS_REGION" \
+            --db-instance-identifier postech-dev-postgres \
+            --query 'DBInstances[0].MasterUserSecret.SecretArn' \
+            --output text)"
+          if [ -z "$database_secret_arn" ] || [ "$database_secret_arn" = "None" ]; then
+            echo "::error::RDS did not return a managed master secret ARN."
+            exit 1
+          fi
+          echo "TF_VAR_database_secret_arn=$database_secret_arn" >> "$GITHUB_ENV"
+
+      - name: Restore restricted EKS API access
+        if: ${{ always() && steps.aws_credentials.conclusion == 'success' }}
+        env:
+          EKS_ADMIN_CIDR_JSON: ${{ secrets.EKS_ADMIN_CIDR_JSON }}
+        run: bash .github/scripts/eks-runner-api-access.sh restore
+
+      - name: Set up Terraform
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: 1.13.4
+          terraform_wrapper: false
+
+      - name: Initialize Terraform with remote state
+        working-directory: infra/terraform
+        run: |
+          terraform init -input=false \
+            -backend-config="bucket=$TF_STATE_BUCKET" \
+            -backend-config="key=$TF_STATE_KEY" \
+            -backend-config="region=$AWS_REGION" \
+            -backend-config="encrypt=true" \
+            -backend-config="use_lockfile=true"
+
+      - name: Validate Terraform configuration
+        working-directory: infra/terraform
+        run: terraform validate
+
+      - name: Apply Terraform
+        working-directory: infra/terraform
+        run: |
+          terraform apply -input=false -auto-approve \
+            -var="lambda_package_path=$GITHUB_WORKSPACE/lambda/auth/build/auth_lambda.zip"
+
+      - name: Ensure public Function URL invoke permission
+        env:
+          AWS_REGION: ${{ secrets.AWS_REGION }}
+        run: bash .github/scripts/ensure-function-url-permission.sh
+
+      - name: Smoke-test login, refresh, and Django access-token compatibility
+        run: |
+          set -euo pipefail
+          auth_url="$(terraform -chdir=infra/terraform output -raw function_url)"
+          login_payload="$(jq -nc \
+            --arg username atendente \
+            --arg password "$POSTECH_DEMO_PASSWORD" \
+            '{username:$username,password:$password}')"
+          health_status="$(curl --silent --show-error --max-time 20 \
+            --output /dev/null --write-out '%{http_code}' \
+            "$auth_url/api/health/")"
+          if [ "$health_status" != "200" ]; then
+            echo "::error::Authorization Lambda health check returned HTTP $health_status."
+            exit 1
+          fi
+
+          login_response="$(curl --fail --silent --show-error --max-time 20 \
+            -H 'content-type: application/json' \
+            -d "$login_payload" "$auth_url/api/token/")"
+          jq -er '.access | strings | select(length > 0)' <<< "$login_response" >/dev/null
+          refresh_token="$(jq -er '.refresh | strings | select(length > 0)' <<< "$login_response")"
+
+          refresh_response="$(curl --fail --silent --show-error --max-time 20 \
+            -H 'content-type: application/json' \
+            -d "$(jq -nc --arg refresh "$refresh_token" '{refresh:$refresh}')" \
+            "$auth_url/api/token/refresh/")"
+          rotated_access_token="$(jq -er '.access | strings | select(length > 0)' <<< "$refresh_response")"
+
+          profile_status="$(curl --silent --show-error --max-time 20 \
+            --output /dev/null --write-out '%{http_code}' \
+            -H "Authorization: Bearer $rotated_access_token" \
+            "$POSTECH_API_URL/api/profile/")"
+          if [ "$profile_status" != "200" ]; then
+            echo "::error::The Django API rejected the Lambda-issued access token (HTTP $profile_status)."
+            exit 1
+          fi
+
+          {
+            echo "## Authorization Lambda"
+            echo ""
+            echo "- Function URL: $auth_url"
+            echo "- Login and refresh: passed"
+            echo "- Access token accepted by Django /api/profile/: passed"
+          } >> "$GITHUB_STEP_SUMMARY"

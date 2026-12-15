@@ -1,0 +1,12 @@
+.terraform/
+*.tfstate
+*.tfstate.*
+*.tfplan
+*.tfvars
+*.tfvars.json
+lambda/auth/build/
+lambda/auth/__pycache__/
+*.py[cod]
+__pycache__/
+.venv/
+venv/
