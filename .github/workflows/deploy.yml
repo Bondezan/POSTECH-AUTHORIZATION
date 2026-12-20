@@ -85,7 +85,7 @@ jobs:
           test -n "$AWS_SESSION_TOKEN"
           test -n "$AWS_REGION"
           test -n "$EXPECTED_AWS_ACCOUNT_ID"
-          python3 - <<'PY'
+          normalized_cidrs="$(python3 - <<'PY'
           import ipaddress
           import json
           import os
@@ -100,6 +100,7 @@ jobs:
               print("::error::EKS_ADMIN_CIDR_JSON must contain at least one IPv4 CIDR.")
               raise SystemExit(1)
 
+          normalized_cidrs = []
           for index, cidr in enumerate(cidrs, start=1):
               if not isinstance(cidr, str):
                   print(f"::error::EKS_ADMIN_CIDR_JSON item {index} must be a string.")
@@ -112,10 +113,14 @@ jobs:
               if network.version != 4 or network.prefixlen == 0:
                   print(f"::error::EKS_ADMIN_CIDR_JSON item {index} must be a restricted IPv4 CIDR.")
                   raise SystemExit(1)
+              normalized_cidrs.append(str(network))
+
+          print(json.dumps(sorted(set(normalized_cidrs)), separators=(",", ":")))
           PY
+          )"
           echo "AWS_REGION=$AWS_REGION" >> "$GITHUB_ENV"
           echo "EXPECTED_AWS_ACCOUNT_ID=$EXPECTED_AWS_ACCOUNT_ID" >> "$GITHUB_ENV"
-          echo "EKS_ADMIN_CIDR_JSON=$EKS_ADMIN_CIDR_JSON" >> "$GITHUB_ENV"
+          echo "EKS_ADMIN_CIDR_JSON=$normalized_cidrs" >> "$GITHUB_ENV"
           echo "TF_VAR_aws_region=$AWS_REGION" >> "$GITHUB_ENV"
           echo "TF_STATE_KEY=postech/auth-lambda/terraform.tfstate" >> "$GITHUB_ENV"
 
@@ -188,8 +193,6 @@ jobs:
           version: v1.34.0
 
       - name: Prepare EKS access and JWT signing secret
-        env:
-          EKS_ADMIN_CIDR_JSON: ${{ secrets.EKS_ADMIN_CIDR_JSON }}
         run: |
           set -euo pipefail
           bash .github/scripts/eks-runner-api-access.sh allow
@@ -267,8 +270,6 @@ jobs:
 
       - name: Restore restricted EKS API access
         if: ${{ always() && steps.aws_credentials.conclusion == 'success' }}
-        env:
-          EKS_ADMIN_CIDR_JSON: ${{ secrets.EKS_ADMIN_CIDR_JSON }}
         run: bash .github/scripts/eks-runner-api-access.sh restore
 
       - name: Set up Terraform
