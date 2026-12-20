@@ -47,6 +47,10 @@ data "aws_secretsmanager_secret" "jwt_signing_key" {
   name = var.jwt_signing_secret_name
 }
 
+data "aws_iam_role" "lambda" {
+  name = "LabRole"
+}
+
 resource "aws_security_group" "secretsmanager_endpoint" {
   name        = "${local.function_name}-secrets-endpoint"
   description = "Allow the authentication Lambda to reach Secrets Manager"
@@ -77,51 +81,9 @@ resource "aws_vpc_endpoint" "secretsmanager" {
   }
 }
 
-resource "aws_iam_role" "lambda" {
-  name = "${local.function_name}-execution"
-
-  assume_role_policy = jsonencode({
-    Version = "2012-10-17"
-    Statement = [{
-      Effect = "Allow"
-      Principal = {
-        Service = "lambda.amazonaws.com"
-      }
-      Action = "sts:AssumeRole"
-    }]
-  })
-}
-
-resource "aws_iam_role_policy_attachment" "basic_execution" {
-  role       = aws_iam_role.lambda.name
-  policy_arn = "arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole"
-}
-
-resource "aws_iam_role_policy_attachment" "vpc_access" {
-  role       = aws_iam_role.lambda.name
-  policy_arn = "arn:aws:iam::aws:policy/service-role/AWSLambdaVPCAccessExecutionRole"
-}
-
-resource "aws_iam_role_policy" "read_auth_secrets" {
-  name = "${local.function_name}-read-secrets"
-  role = aws_iam_role.lambda.id
-
-  policy = jsonencode({
-    Version = "2012-10-17"
-    Statement = [{
-      Effect = "Allow"
-      Action = ["secretsmanager:GetSecretValue"]
-      Resource = [
-        var.database_secret_arn,
-        data.aws_secretsmanager_secret.jwt_signing_key.arn,
-      ]
-    }]
-  })
-}
-
 resource "aws_lambda_function" "auth" {
   function_name    = local.function_name
-  role             = aws_iam_role.lambda.arn
+  role             = data.aws_iam_role.lambda.arn
   runtime          = "python3.12"
   handler          = "handler.lambda_handler"
   filename         = var.lambda_package_path
@@ -144,9 +106,6 @@ resource "aws_lambda_function" "auth" {
   }
 
   depends_on = [
-    aws_iam_role_policy_attachment.basic_execution,
-    aws_iam_role_policy_attachment.vpc_access,
-    aws_iam_role_policy.read_auth_secrets,
     aws_vpc_endpoint.secretsmanager,
   ]
 }

@@ -34,10 +34,13 @@ existente:
 | `EKS_ADMIN_CIDR_JSON` | CIDRs administrativos, por exemplo `["203.0.113.10/32"]` |
 
 O workflow também precisa das permissões AWS para ler o Secret do cluster, ler e
-atualizar Secrets Manager, consultar EKS/RDS, criar o endpoint VPC e os recursos
-Lambda/IAM, e acessar o bucket de state. Não cadastre credenciais em arquivos do
-repositório. As credenciais temporárias do AWS Academy devem ser atualizadas quando
-expirarem.
+atualizar Secrets Manager, consultar EKS/RDS, criar o endpoint VPC e a Lambda,
+passar a role `LabRole` para a Lambda (`iam:PassRole`) e acessar o bucket de state.
+O Terraform consulta essa role pelo nome e não a cria nem altera. Ela é compartilhada
+com o EKS e tem permissões mais amplas que uma role dedicada; confirme que suas
+políticas permitem à Lambda gravar logs, acessar a VPC e ler os secrets necessários.
+Não cadastre credenciais em arquivos do repositório. As credenciais temporárias do
+AWS Academy devem ser atualizadas quando expirarem.
 
 ## CI/CD
 
