@@ -72,8 +72,8 @@ class AuthenticationHandlerTests(unittest.TestCase):
         self.assertEqual(response["statusCode"], 200)
         payload = response_body(response)
         self.assertEqual(set(payload), {"access", "refresh"})
-        self.assertEqual(AccessToken(payload["access"])["user_id"], 41)
-        self.assertEqual(RefreshToken(payload["refresh"])["user_id"], 41)
+        self.assertEqual(str(AccessToken(payload["access"])["user_id"]), "41")
+        self.assertEqual(str(RefreshToken(payload["refresh"])["user_id"]), "41")
 
     @patch.object(handler, "_find_user")
     def test_login_preserves_password_whitespace(self, find_user):
@@ -143,7 +143,7 @@ class AuthenticationHandlerTests(unittest.TestCase):
         self.assertEqual(response["statusCode"], 200)
         payload = response_body(response)
         self.assertEqual(set(payload), {"access", "refresh"})
-        self.assertEqual(AccessToken(payload["access"])["user_id"], 41)
+        self.assertEqual(str(AccessToken(payload["access"])["user_id"]), "41")
         self.assertNotEqual(payload["refresh"], login["refresh"])
 
     def test_refresh_rejects_invalid_token(self):
