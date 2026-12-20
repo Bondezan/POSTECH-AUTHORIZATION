@@ -307,6 +307,7 @@ jobs:
         run: |
           set -euo pipefail
           auth_url="$(terraform -chdir=infra/terraform output -raw function_url)"
+          auth_url="${auth_url%/}"
           login_payload="$(jq -nc \
             --arg username atendente \
             --arg password "$POSTECH_DEMO_PASSWORD" \
