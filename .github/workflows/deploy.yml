@@ -85,8 +85,34 @@ jobs:
           test -n "$AWS_SESSION_TOKEN"
           test -n "$AWS_REGION"
           test -n "$EXPECTED_AWS_ACCOUNT_ID"
-          jq -e 'type == "array" and length > 0 and all(.[]; type == "string" and test("^([0-9]{1,3}\\.){3}[0-9]{1,3}/([0-9]|[12][0-9]|3[0-2])$") and . != "0.0.0.0/0")' \
-            <<< "$EKS_ADMIN_CIDR_JSON" > /dev/null
+          python3 - <<'PY'
+          import ipaddress
+          import json
+          import os
+
+          try:
+              cidrs = json.loads(os.environ["EKS_ADMIN_CIDR_JSON"])
+          except json.JSONDecodeError as exc:
+              print("::error::EKS_ADMIN_CIDR_JSON must be a JSON array of IPv4 CIDRs.")
+              raise SystemExit(1) from exc
+
+          if not isinstance(cidrs, list) or not cidrs:
+              print("::error::EKS_ADMIN_CIDR_JSON must contain at least one IPv4 CIDR.")
+              raise SystemExit(1)
+
+          for index, cidr in enumerate(cidrs, start=1):
+              if not isinstance(cidr, str):
+                  print(f"::error::EKS_ADMIN_CIDR_JSON item {index} must be a string.")
+                  raise SystemExit(1)
+              try:
+                  network = ipaddress.ip_network(cidr, strict=True)
+              except ValueError:
+                  print(f"::error::EKS_ADMIN_CIDR_JSON item {index} is not a valid network CIDR.")
+                  raise SystemExit(1)
+              if network.version != 4 or network.prefixlen == 0:
+                  print(f"::error::EKS_ADMIN_CIDR_JSON item {index} must be a restricted IPv4 CIDR.")
+                  raise SystemExit(1)
+          PY
           echo "AWS_REGION=$AWS_REGION" >> "$GITHUB_ENV"
           echo "EXPECTED_AWS_ACCOUNT_ID=$EXPECTED_AWS_ACCOUNT_ID" >> "$GITHUB_ENV"
           echo "EKS_ADMIN_CIDR_JSON=$EKS_ADMIN_CIDR_JSON" >> "$GITHUB_ENV"
