@@ -31,6 +31,10 @@ data "aws_eks_cluster" "application" {
   name = "postech-${var.environment}"
 }
 
+data "aws_db_instance" "application" {
+  db_instance_identifier = "postech-${var.environment}-postgres"
+}
+
 data "aws_subnets" "private" {
   filter {
     name   = "vpc-id"
@@ -100,6 +104,7 @@ resource "aws_lambda_function" "auth" {
   environment {
     variables = {
       DATABASE_NAME       = var.database_name
+      DATABASE_HOST       = data.aws_db_instance.application.address
       DATABASE_SECRET_ARN = var.database_secret_arn
       JWT_SECRET_ARN      = data.aws_secretsmanager_secret.jwt_signing_key.arn
     }

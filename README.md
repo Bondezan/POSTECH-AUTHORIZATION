@@ -52,7 +52,8 @@ Não execute esse deploy ao mesmo tempo que o workflow AWS do repositório
 
 O workflow recupera a chave Django existente do Secret Kubernetes e grava seu valor
 no Secrets Manager como `postech/dev/auth-jwt-signing-key`, preservando a compatibilidade
-dos tokens. Depois consulta o secret master gerenciado pelo RDS, aplica a Lambda e
+dos tokens. O Terraform consulta o endpoint do RDS separadamente; o secret master
+fornece as credenciais do banco. Depois aplica a Lambda e
 faz smoke tests de login, refresh e uso do access token em `/api/profile/`.
 O workflow também instala a permissão pública de invocação restrita à Function URL,
 exigida pela AWS para URLs com autenticação `NONE`.

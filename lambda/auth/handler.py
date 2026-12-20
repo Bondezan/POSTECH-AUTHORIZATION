@@ -182,7 +182,7 @@ def _find_user(username: str) -> Optional[dict]:
             dbname=os.environ.get("DATABASE_NAME", "postech"),
             user=credentials["username"],
             password=credentials["password"],
-            host=credentials["host"],
+            host=os.environ["DATABASE_HOST"],
             port=credentials.get("port", 5432),
             sslmode="require",
             connect_timeout=5,

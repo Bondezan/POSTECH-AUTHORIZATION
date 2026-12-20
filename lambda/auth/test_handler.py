@@ -1,7 +1,9 @@
 import json
 import os
+import sys
 import unittest
-from unittest.mock import patch
+from types import ModuleType
+from unittest.mock import Mock, patch
 
 import handler
 
@@ -55,6 +57,47 @@ class AuthenticationHandlerTests(unittest.TestCase):
 
         self.assertEqual(response["statusCode"], 200)
         self.assertEqual(response_body(response), {"status": "ok"})
+
+    def test_database_host_comes_from_environment(self):
+        cursor = Mock()
+        cursor.fetchone.return_value = None
+        cursor_context = Mock()
+        cursor_context.__enter__ = Mock(return_value=cursor)
+        cursor_context.__exit__ = Mock(return_value=False)
+        connection = Mock()
+        connection.cursor.return_value = cursor_context
+        psycopg2 = ModuleType("psycopg2")
+        psycopg2.Error = RuntimeError
+        psycopg2.connect = Mock(return_value=connection)
+
+        with patch.dict(
+            os.environ,
+            {
+                "DATABASE_NAME": "postech",
+                "DATABASE_HOST": "db.example.internal",
+                "DATABASE_SECRET_ARN": "arn:aws:secretsmanager:local:database",
+            },
+        ):
+            with patch.dict(sys.modules, {"psycopg2": psycopg2}):
+                with patch.object(
+                    handler,
+                    "_load_secret",
+                    return_value=json.dumps(
+                        {"username": "db-user", "password": "db-password"},
+                    ),
+                ):
+                    result = handler._find_user("atendente")
+
+        self.assertIsNone(result)
+        psycopg2.connect.assert_called_once_with(
+            dbname="postech",
+            user="db-user",
+            password="db-password",
+            host="db.example.internal",
+            port=5432,
+            sslmode="require",
+            connect_timeout=5,
+        )
 
     @patch.object(handler, "_find_user")
     def test_login_returns_simplejwt_compatible_access_and_refresh(self, find_user):
